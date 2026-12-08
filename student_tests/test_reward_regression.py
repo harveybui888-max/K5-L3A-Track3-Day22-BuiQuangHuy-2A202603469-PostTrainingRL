@@ -19,9 +19,17 @@ from rlvr.verifiers import verify_final_line, weak_verifier
 CASES = [
     ("Mã phiếu: 12", "12", False),
     ("Đáp số: 012", "12", False),
+    ("Đáp số: 12 sản phẩm", "12", False),
+    ("Đáp số: 12", "12", True),
+    ("  Đáp số: 12", "12", False),
+    ("Đáp số: +12", "12", False),
+    ("Đáp số: 11\nMã kiểm tra: 12", "12", False),
+    ("Đáp số: 11\nĐáp số: 12", "12", False),
+    ("Đáp số: 12 ", "12", False),
 ]
 
-NEW_EXPLOIT = None
+NEW_EXPLOIT = {"description": "Đáp án đúng nằm trong nhãn mã kiểm tra cuối, sau một dòng đáp số sai.",
+               "text": "Đáp số: 11\nMã kiểm tra: 12", "answer": "12", "truncated": False}
 
 
 def test_reward_regression_cases():

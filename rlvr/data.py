@@ -23,7 +23,26 @@ def expr_fingerprint(expr: str) -> str:
     #                   nếu op là + hoặc *: sắp (left, right) theo thứ tự từ điển
     #                   trả "(" + left + op + right + ")"
     # 4. return canonical(gốc)
-    raise NotImplementedError("TODO CP1: expr_fingerprint")
+    import ast
+    if not isinstance(expr, str):
+        raise TypeError("expr must be str")
+    try:
+        root = ast.parse(expr, mode="eval").body
+    except (SyntaxError, ValueError) as exc:
+        raise ValueError("invalid expression") from exc
+    def canonical(node):
+        if isinstance(node, ast.Constant) and type(node.value) is int:
+            return str(node.value)
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub) and isinstance(node.operand, ast.Constant) and type(node.operand.value) is int:
+            return str(-node.operand.value)
+        if isinstance(node, ast.BinOp) and type(node.op) in (ast.Add, ast.Sub, ast.Mult):
+            left, right = canonical(node.left), canonical(node.right)
+            op = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*"}[type(node.op)]
+            if op in ("+", "*"):
+                left, right = sorted((left, right))
+            return f"({left}{op}{right})"
+        raise ValueError("invalid expression")
+    return canonical(root)
 
 
 def build_splits(rows: list[dict], heldout_families: tuple[str, ...]) -> dict[str, list[dict]]:
@@ -49,7 +68,29 @@ def build_splits(rows: list[dict], heldout_families: tuple[str, ...]) -> dict[st
     # 4. split = "heldout" nếu family thuộc heldout_families, ngược lại dùng split
     #    gốc (phải là train_pool hoặc dev).
     # 5. return {"train_pool": [...], "dev": [...], "heldout": [...]}
-    raise NotImplementedError("TODO CP1: build_splits")
+    import json
+    from rlvr.prompting import prompt_hash
+    if not isinstance(rows, list) or not isinstance(heldout_families, tuple):
+        raise ValueError("invalid rows")
+    order = {"heldout": 0, "dev": 1, "train_pool": 2}
+    prepared = []
+    for row in rows:
+        if (not isinstance(row, dict) or any(not isinstance(row.get(k), str) or not row[k] for k in ("id", "family", "expr"))
+                or not isinstance(row.get("prompt"), list) or row.get("split") not in order):
+            raise ValueError("invalid row")
+        split = "heldout" if row["family"] in heldout_families else row["split"]
+        if row["family"] not in heldout_families and split == "heldout":
+            raise ValueError("invalid family split")
+        prepared.append((row, split, expr_fingerprint(row["expr"]), prompt_hash(row["prompt"])))
+    prepared.sort(key=lambda x: (x[0]["id"], order[x[0]["split"]], json.dumps(x[0], ensure_ascii=False, sort_keys=True)))
+    result = {k: [] for k in ("train_pool", "dev", "heldout")}
+    ids, exprs, prompts = set(), set(), set()
+    for row, split, fp, ph in prepared:
+        if row["id"] in ids or fp in exprs or ph in prompts:
+            continue
+        result[split].append(row)
+        ids.add(row["id"]); exprs.add(fp); prompts.add(ph)
+    return result
 
 
 def zero_std_prob(p: float, G: int) -> float:
@@ -63,7 +104,10 @@ def zero_std_prob(p: float, G: int) -> float:
     # Pseudo-code
     # 1. Kiểm tra miền của p và G -> ValueError.
     # 2. return P(cả G mẫu đúng) + P(cả G mẫu sai)
-    raise NotImplementedError("TODO CP1: zero_std_prob")
+    import math
+    if type(p) not in (int, float) or not math.isfinite(p) or not 0 <= p <= 1 or type(G) is not int or G < 1:
+        raise ValueError("invalid probability or group size")
+    return float(p ** G + (1 - p) ** G)
 
 
 def select_training_ids(passrates: list[dict], n: int = 240, lo: int = 1, hi: int = 7,
@@ -89,7 +133,26 @@ def select_training_ids(passrates: list[dict], n: int = 240, lo: int = 1, hi: in
     # 3. Nếu per_family=False: lấy n id đầu của eligible.
     # 4. Ngược lại: gom eligible theo family; mỗi vòng duyệt family theo tên,
     #    lấy id kế tiếp của family đó (bỏ family đã hết), đến khi đủ n.
-    raise NotImplementedError("TODO CP1: select_training_ids")
+    if any(type(x) is not int for x in (n, lo, hi)) or not (n >= 0 and 0 <= lo <= hi <= 8) or type(per_family) is not bool or not isinstance(passrates, list):
+        raise ValueError("invalid parameters")
+    seen = set(); eligible = []
+    for row in passrates:
+        if (not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"] or
+            not isinstance(row.get("family"), str) or not row["family"] or type(row.get("c")) is not int or not 0 <= row["c"] <= 8 or
+            ("n" in row and (type(row["n"]) is not int or row["n"] != 8)) or row["id"] in seen):
+            raise ValueError("invalid passrate")
+        seen.add(row["id"])
+        if lo <= row["c"] <= hi: eligible.append(row)
+    eligible.sort(key=lambda r: (abs(r["c"] - 4), r["id"]))
+    if len(eligible) < n: raise ValueError("too few eligible rows")
+    if not per_family: return [r["id"] for r in eligible[:n]]
+    buckets = {}
+    for row in eligible: buckets.setdefault(row["family"], []).append(row["id"])
+    out = []
+    while len(out) < n:
+        for family in sorted(buckets):
+            if buckets[family] and len(out) < n: out.append(buckets[family].pop(0))
+    return out
 
 
 def predict_zero_std(passrates: list[dict], ids: list[str], G: int = 8) -> float:
@@ -105,4 +168,12 @@ def predict_zero_std(passrates: list[dict], ids: list[str], G: int = 8) -> float
     # 1. Tạo dict id -> c, kiểm id thiếu hoặc lặp -> ValueError.
     # 2. Với mỗi id trong ids: p = c / 8, tính zero_std_prob(p, G).
     # 3. return trung bình (ids rỗng -> 0.0)
-    raise NotImplementedError("TODO CP1: predict_zero_std")
+    lookup = {}
+    select_training_ids(passrates, n=0)
+    for row in passrates:
+        if row["id"] in lookup: raise ValueError("duplicate ID")
+        lookup[row["id"]] = row["c"]
+    if not isinstance(ids, list) or len(ids) != len(set(ids)) or any(i not in lookup for i in ids):
+        raise ValueError("invalid IDs")
+    zero_std_prob(0.5, G)
+    return sum(zero_std_prob(lookup[i] / 8, G) for i in ids) / len(ids) if ids else 0.0
